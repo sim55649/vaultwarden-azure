@@ -20,13 +20,6 @@ if [ -z "$image" ]; then
   exit 1
 fi
 
-# Custom domains and certificates are bound with `az containerapp hostname`:
-# pass the current bindings back so that a deployment never removes them.
-domains=$($AZ containerapp show -g "$RG" -n "$APP" \
-  --query 'properties.configuration.ingress.customDomains' -o json 2>/dev/null || true)
-[ -n "$domains" ] && [ "$domains" != null ] || domains='[]'
-domains=$(echo "$domains" | jq -c .)
-
 case "${ALLOWED_IP_RANGES:-}" in
   cloudflare) ranges=$(curl -fsS https://www.cloudflare.com/ips-v4 | jq -R . | jq -sc 'map(select(length > 0))') ;;
   "") ranges='[]' ;;
@@ -37,8 +30,7 @@ $AZ deployment group create -g "$RG" -n vaultwarden \
   --template-file infra/main.bicep \
   --parameters prefix="$PREFIX" image="$image" adminPrincipalId="$admin" \
                githubRepo="$GITHUB_REPO" domain="${DOMAIN:-}" ipHeader="$IP_HEADER" \
-               allowedIpRanges="$ranges" customDomains="$domains" \
-               minReplicas="$MIN_REPLICAS" deployApp=true \
+               allowedIpRanges="$ranges" minReplicas="$MIN_REPLICAS" deployApp=true \
                "$@" \
   --query 'properties.outputs' -o json
 

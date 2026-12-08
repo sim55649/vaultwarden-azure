@@ -25,9 +25,6 @@ param ipHeader string = 'X-Forwarded-For'
 @description('CIDR ranges allowed to reach the ingress. Empty = everyone.')
 param allowedIpRanges array = []
 
-@description('Custom domain bindings of the app, as returned by Container Apps (kept across deployments by scripts/deploy.sh).')
-param customDomains array = []
-
 @description('0 = scale to zero when idle (free tier), 1 = always on.')
 @allowed([0, 1])
 param minReplicas int = 0
@@ -458,7 +455,6 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
         transport: 'auto'
         allowInsecure: false
         traffic: [{ latestRevision: true, weight: 100 }]
-        customDomains: customDomains
         ipSecurityRestrictions: [
           for (cidr, i) in allowedIpRanges: {
             name: 'allow-${i}'
