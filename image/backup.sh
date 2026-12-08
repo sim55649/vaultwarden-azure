@@ -28,7 +28,7 @@ fi
 
 token=$(curl -fsS -H "X-IDENTITY-HEADER: $IDENTITY_HEADER" \
   "$IDENTITY_ENDPOINT?api-version=2019-08-01&resource=https%3A%2F%2Fstorage.azure.com%2F&client_id=$AZURE_CLIENT_ID" \
-  | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
+  | sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
 [ -n "$token" ] || { echo "[backup] FATAL: no token from the managed identity" >&2; exit 1; }
 
 upload() { # $1 = local file, $2 = blob name

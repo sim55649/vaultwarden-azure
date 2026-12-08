@@ -186,6 +186,13 @@ resource cSnapshots 'Microsoft.Storage/storageAccounts/blobServices/containers@2
   properties: { publicAccess: 'None' }
 }
 
+// Holds the lock blob leased by the running instance (single writer).
+resource cLocks 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: stDbBlob
+  name: 'locks'
+  properties: { publicAccess: 'None' }
+}
+
 resource stDbLifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05-01' = {
   parent: stDb
   name: 'default'
@@ -336,6 +343,16 @@ resource raAppReplica 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+resource raAppLocks 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(cLocks.id, idApp.id, roleBlobWriter.id)
+  scope: cLocks
+  properties: {
+    roleDefinitionId: roleBlobWriter.id
+    principalId: idApp.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 resource raBackupReplica 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(cLitestream.id, idBackup.id, roles.blobReader)
   scope: cLitestream
@@ -426,7 +443,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
     type: 'UserAssigned'
     userAssignedIdentities: { '${idApp.id}': {} }
   }
-  dependsOn: [raAppKv, raAppReplica]
+  dependsOn: [raAppKv, raAppReplica, raAppLocks]
   properties: {
     environmentId: env.id
     workloadProfileName: 'Consumption'
@@ -463,6 +480,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
           resources: { cpu: json('0.25'), memory: '0.5Gi' }
           env: concat(litestreamEnv, [
             { name: 'AZURE_CLIENT_ID', value: idApp.properties.clientId }
+            { name: 'LOCK_URL', value: '${stDb.properties.primaryEndpoints.blob}${cLocks.name}/vaultwarden.lock' }
             { name: 'ALLOW_EMPTY_START', value: allowEmptyStart ? 'true' : 'false' }
             { name: 'DOMAIN', value: publicUrl }
             { name: 'IP_HEADER', value: ipHeader }

@@ -26,16 +26,6 @@ case "${ALLOWED_IP_RANGES:-}" in
   *) ranges=$(printf '%s\n' $ALLOWED_IP_RANGES | jq -R . | jq -sc .) ;;
 esac
 
-# Never let two revisions write to the replica at the same time: if the app
-# exists, stop its active revision before the template changes.
-if $AZ containerapp show -g "$RG" -n "$APP" -o none 2>/dev/null; then
-  for rev in $($AZ containerapp revision list -g "$RG" -n "$APP" --query '[?properties.active].name' -o tsv); do
-    echo "stopping revision $rev"
-    $AZ containerapp revision deactivate -g "$RG" -n "$APP" --revision "$rev" -o none
-  done
-  sleep 20
-fi
-
 $AZ deployment group create -g "$RG" -n vaultwarden \
   --template-file infra/main.bicep \
   --parameters prefix="$PREFIX" image="$image" adminPrincipalId="$admin" \
@@ -43,3 +33,14 @@ $AZ deployment group create -g "$RG" -n vaultwarden \
                allowedIpRanges="$ranges" minReplicas="$MIN_REPLICAS" deployApp=true \
                "$@" \
   --query 'properties.outputs' -o json
+
+# Single writer: a new revision waits for the writer lock held by the old one.
+# Stop every older revision Container Apps may keep alive, so it can take over.
+if $AZ containerapp show -g "$RG" -n "$APP" -o none 2>/dev/null; then
+  latest=$($AZ containerapp show -g "$RG" -n "$APP" --query properties.latestRevisionName -o tsv)
+  for rev in $($AZ containerapp revision list -g "$RG" -n "$APP" \
+      --query "[?properties.active && name!='$latest'].name" -o tsv); do
+    echo "stopping old revision $rev" >&2
+    $AZ containerapp revision deactivate -g "$RG" -n "$APP" --revision "$rev" -o none
+  done
+fi

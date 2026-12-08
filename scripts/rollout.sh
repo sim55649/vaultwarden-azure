@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Roll out a new image without ever running two Litestream writers at the same
-# time: stop the active revision first (graceful shutdown + final sync), then
-# start the new one. If the new revision is not healthy, roll back the same way.
+# Roll out a new image.
+#
+# A single writer is guaranteed by the writer lock in the entrypoint: the new
+# revision waits until the old one has stopped and released the lock. After the
+# update every older revision is stopped explicitly (Container Apps may keep it
+# alive), then the new one is checked; if it is not healthy, roll back the same way.
 #
 # Usage: scripts/rollout.sh <resource-group> <image@sha256:...> [public-url]
 # Env:   AZ (default: az), APP (default: ca-vw), JOB (default: caj-vw-backup)
@@ -19,38 +22,42 @@ current_image() {
     --query 'properties.template.containers[0].image' -o tsv
 }
 
-stop_active_revisions() {
-  local rev n i
+latest_revision() {
+  $AZ containerapp show -g "$RG" -n "$APP" --query properties.latestRevisionName -o tsv
+}
+
+stop_old_revisions() {
+  local latest rev
+  latest=$(latest_revision)
   for rev in $($AZ containerapp revision list -g "$RG" -n "$APP" \
-      --query '[?properties.active].name' -o tsv); do
-    echo "stopping revision $rev"
+      --query "[?properties.active && name!='$latest'].name" -o tsv); do
+    echo "stopping old revision $rev"
     $AZ containerapp revision deactivate -g "$RG" -n "$APP" --revision "$rev" -o none
-    for i in $(seq 1 24); do
-      n=$($AZ containerapp replica list -g "$RG" -n "$APP" --revision "$rev" \
-        --query 'length(@)' -o tsv 2>/dev/null || echo 0)
-      [ "${n:-0}" = 0 ] && break
-      sleep 5
-    done
   done
 }
 
 switch_to() {
-  stop_active_revisions
   $AZ containerapp update -g "$RG" -n "$APP" --image "$1" -o none
-  local latest
-  latest=$($AZ containerapp show -g "$RG" -n "$APP" \
-    --query 'properties.latestRevisionName' -o tsv)
-  $AZ containerapp revision activate -g "$RG" -n "$APP" --revision "$latest" -o none 2>/dev/null || true
-  echo "running $1 (revision $latest)"
+  stop_old_revisions
+  echo "running $1 (revision $(latest_revision))"
 }
 
 healthy() {
-  [ -z "$URL" ] && return 0
-  local i
+  local i latest state
+  latest=$(latest_revision)
   for i in $(seq 1 18); do
-    if curl -fsS --max-time 20 "$URL/alive" >/dev/null 2>&1; then
-      echo "health check ok: $URL/alive"
-      return 0
+    if [ -n "$URL" ]; then
+      if curl -fsS --max-time 20 "$URL/alive" >/dev/null 2>&1; then
+        echo "health check ok: $URL/alive"
+        return 0
+      fi
+    else
+      state=$($AZ containerapp revision show -g "$RG" -n "$APP" --revision "$latest" \
+        --query properties.healthState -o tsv 2>/dev/null || true)
+      if [ "$state" = Healthy ]; then
+        echo "revision $latest is healthy"
+        return 0
+      fi
     fi
     sleep 10
   done
@@ -67,7 +74,7 @@ switch_to "$IMAGE"
 if ! healthy; then
   echo "new image is not healthy: rolling back to $previous" >&2
   switch_to "$previous"
-  healthy || echo "WARNING: rollback is not healthy either, check the logs" >&2
+  healthy || echo "WARNING: the rollback is not healthy either, check the logs" >&2
   exit 1
 fi
 

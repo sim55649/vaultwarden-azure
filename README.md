@@ -10,7 +10,7 @@ Client Bitwarden ──HTTPS──▶ Cloudflare (proxy, WAF, Access su /admin)
                                   ▼
              Azure Container Apps · 1 replica max · scale-to-zero
              ┌──────────────────────────────────────────────┐
-             │ entrypoint.sh: ripristina il DB dal Blob      │
+             │ entrypoint.sh: lock esclusivo, ripristino DB  │
              │ litestream replicate ──exec──▶ vaultwarden    │  uid 10001, porta 8080
              │ /data (effimero) · /secrets (Key Vault)       │
              │ /files (Azure Files: allegati e Send)         │
@@ -19,7 +19,8 @@ Client Bitwarden ──HTTPS──▶ Cloudflare (proxy, WAF, Access su /admin)
                     ▼
    Storage "db" (solo Entra ID, ZRS, versioning, soft delete 30 gg)
      ├─ litestream/  replica continua (~1 s), mai cancellata
-     └─ snapshots/   copia notturna verificata (job di backup), 365 gg
+     ├─ snapshots/   copia notturna verificata (job di backup), 365 gg
+     └─ locks/       lease dell'istanza che scrive
 ```
 
 ## Sicurezza
@@ -35,8 +36,11 @@ Client Bitwarden ──HTTPS──▶ Cloudflare (proxy, WAF, Access su /admin)
 - **Chiave RSA delle sessioni in Key Vault** (RBAC, purge protection): i riavvii non
   disconnettono i client.
 - **Vaultwarden senza root**, porta 8080, `no_new_privs`.
-- **Una sola replica**: gli aggiornamenti fermano la revisione attiva prima di
-  avviare la nuova (`scripts/rollout.sh`), così due istanze non scrivono mai insieme.
+- **Un solo processo che scrive.** Prima di ripristinare il database l'istanza
+  prende un lease esclusivo su un blob di lock (60 s, rinnovato ogni 15 s). Se
+  Container Apps tiene viva una seconda revisione durante un aggiornamento, la
+  nuova aspetta che la vecchia si fermi e rilasci il lock. Se il lease non si può
+  rinnovare, l'istanza si ferma da sola prima che un'altra possa subentrare.
 - **Deploy da GitHub via OIDC**: nessun segreto su GitHub; l'identità di deploy può
   solo aggiornare l'app e il job.
 - Audit di Key Vault e delle cancellazioni sullo storage in Log Analytics.
@@ -75,8 +79,9 @@ scripts/deploy.sh
 
 Dependabot apre una PR quando esce una nuova versione di Vaultwarden o Litestream.
 Al merge, GitHub Actions costruisce l'immagine e la rilascia con `rollout.sh`:
-ferma la revisione attiva, avvia la nuova, controlla `/alive` e, se non risponde,
-torna all'immagine precedente.
+aggiorna l'app, ferma le revisioni precedenti (la nuova prende il lock appena la
+vecchia lo rilascia), controlla `/alive` e, se non risponde, torna all'immagine
+precedente.
 
 ## Backup e ripristino
 

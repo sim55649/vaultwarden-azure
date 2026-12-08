@@ -3,6 +3,11 @@
 # Vaultwarden as an unprivileged user under `litestream replicate -exec`.
 #
 # Safety rules:
+#  - single writer: before restoring, take an exclusive lease on a lock blob
+#    (Azure Blob lease, 60 s, renewed every 15 s). A second instance, e.g. an
+#    old revision Container Apps keeps alive during an update, waits until the
+#    first one has stopped and released the lock. If the lease cannot be
+#    renewed, this instance stops itself before another one can take over;
 #  - never start with an empty vault by accident: if the replica has no backup,
 #    start only when ALLOW_EMPTY_START=true (used once, for the first deploy);
 #  - if the restore fails (identity, permissions, network), exit instead of
@@ -14,34 +19,139 @@ set -eu
 DB=/data/db.sqlite3
 APP_UID=10001
 APP_GID=10001
+LOCK_URL=${LOCK_URL:-}
+API_VERSION=2021-08-06
+
+child=""
+main_pid=""
+keeper_pid=""
+lease_id=""
+token=""
 
 log() { echo "[entrypoint] $*"; }
-die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
+die() { echo "[entrypoint] FATAL: $*" >&2; release_lock; exit 1; }
 
-# PID 1 ignores signals without a handler: let a stop during startup work.
-child=""
-trap '[ -n "$child" ] && kill "$child" 2>/dev/null; echo "[entrypoint] stopped during startup" >&2; exit 143' TERM INT
+# ---------------------------------------------------------------- writer lock
 
-restore_db() {
-  # The Azure SDK retries for a long time when the storage is unreachable:
-  # fail after RESTORE_TIMEOUT seconds so that the reason shows up in the logs.
-  timeout -k 10 "${RESTORE_TIMEOUT:-60}" \
-    litestream restore -config /etc/litestream.yml -if-replica-exists \
-    -integrity-check full "$DB" &
-  child=$!
-  wait "$child"
+get_token() {
+  token=$(curl -fsS --max-time 10 -H "X-IDENTITY-HEADER: ${IDENTITY_HEADER:-}" \
+    "${IDENTITY_ENDPOINT:-}?api-version=2019-08-01&resource=https%3A%2F%2Fstorage.azure.com%2F&client_id=${AZURE_CLIENT_ID:-}" \
+    2>/dev/null | sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') || true
+  [ -n "$token" ]
 }
+
+# lease <acquire|renew|release> [extra curl args]: prints the HTTP status code
+lease() {
+  action=$1; shift
+  curl -s -o /dev/null -w '%{http_code}' --max-time 10 -X PUT "$LOCK_URL?comp=lease" \
+    -H "Authorization: Bearer $token" -H "x-ms-version: $API_VERSION" \
+    -H "x-ms-lease-action: $action" -H "Content-Length: 0" "$@" || true
+}
+
+acquire_lock() {
+  if [ -z "$LOCK_URL" ]; then
+    log "WARNING: LOCK_URL is not set, running without the writer lock (local tests only)"
+    return 0
+  fi
+  get_token || die "cannot get a token from the managed identity"
+  # Create the lock blob once; fails harmlessly if it already exists.
+  curl -s -o /dev/null --max-time 10 -X PUT "$LOCK_URL" \
+    -H "Authorization: Bearer $token" -H "x-ms-version: $API_VERSION" \
+    -H "x-ms-blob-type: BlockBlob" -H "If-None-Match: *" -H "Content-Length: 0" || true
+  proposed=$(cat /proc/sys/kernel/random/uuid)
+  waited=0
+  denied=0
+  while :; do
+    code=$(lease acquire -H "x-ms-lease-duration: 60" -H "x-ms-proposed-lease-id: $proposed")
+    case $code in
+      201)
+        lease_id=$proposed
+        log "writer lock acquired"
+        return 0 ;;
+      409)
+        denied=0
+        [ $((waited % 30)) -eq 0 ] && log "another instance holds the writer lock, waiting (${waited}s)" ;;
+      401|403)
+        denied=$((denied + 1))
+        [ "$denied" -ge 6 ] && die "the identity is not allowed to lease $LOCK_URL (HTTP $code)"
+        get_token || true ;;
+      *)
+        log "writer lock request failed (HTTP $code), retrying" ;;
+    esac
+    sleep 5 &
+    child=$!; wait "$child"; child=""
+    waited=$((waited + 5))
+    if [ $((waited % 600)) -eq 0 ]; then get_token || true; fi
+  done
+}
+
+# Runs in the background: renews the lease, stops everything if it is lost.
+keep_lock() {
+  fails=0
+  n=0
+  while sleep 15; do
+    n=$((n + 1))
+    if [ $((n % 40)) -eq 0 ]; then get_token || true; fi
+    code=$(lease renew -H "x-ms-lease-id: $lease_id")
+    if [ "$code" = 200 ]; then
+      fails=0
+      continue
+    fi
+    fails=$((fails + 1))
+    log "writer lock renewal failed (HTTP $code, attempt $fails)"
+    get_token || true
+    if [ "$fails" -ge 2 ]; then
+      log "writer lock lost: stopping to avoid two writers"
+      kill -TERM "$main_pid" 2>/dev/null || true
+      return 1
+    fi
+  done
+}
+
+release_lock() {
+  [ -n "$lease_id" ] || return 0
+  get_token || true
+  code=$(lease release -H "x-ms-lease-id: $lease_id")
+  lease_id=""
+  log "writer lock released (HTTP $code)"
+}
+
+# shellcheck disable=SC2329 # invoked by the trap below
+on_term() {
+  log "stop requested"
+  if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; fi
+  if [ -n "$main_pid" ]; then
+    kill -TERM "$main_pid" 2>/dev/null || true
+    wait "$main_pid" 2>/dev/null || true
+  fi
+  if [ -n "$keeper_pid" ]; then kill "$keeper_pid" 2>/dev/null || true; fi
+  release_lock
+  exit 143
+}
+# PID 1 ignores signals without a handler.
+trap on_term TERM INT
+
+# ---------------------------------------------------------------- startup
 
 : "${LITESTREAM_AZURE_ACCOUNT_NAME:?LITESTREAM_AZURE_ACCOUNT_NAME is not set}"
 : "${LITESTREAM_AZURE_CONTAINER:?LITESTREAM_AZURE_CONTAINER is not set}"
 
 mkdir -p /data
 
+# 0. Single writer
+acquire_lock
+
 # 1. Database
 if [ ! -e "$DB" ]; then
   rm -rf "$DB-wal" "$DB-shm" /data/.db.sqlite3-litestream
   log "no local database, restoring from the replica"
-  restore_db || die "restore failed or timed out (identity, permissions or network): refusing to start"
+  # The Azure SDK retries for a long time when the storage is unreachable:
+  # give up after RESTORE_TIMEOUT seconds so that the reason shows up in the logs.
+  timeout -k 10 "${RESTORE_TIMEOUT:-60}" \
+    litestream restore -config /etc/litestream.yml -if-replica-exists \
+    -integrity-check full "$DB" &
+  child=$!
+  wait "$child" || die "restore failed or timed out (identity, permissions or network): refusing to start"
   child=""
   if [ ! -e "$DB" ]; then
     [ "${ALLOW_EMPTY_START:-false}" = "true" ] \
@@ -68,7 +178,26 @@ for d in "${ATTACHMENTS_FOLDER:-/data/attachments}" "${SENDS_FOLDER:-/data/sends
 done
 
 # 4. Litestream replicates continuously and runs Vaultwarden as its child.
-log "starting litestream + vaultwarden as uid $APP_UID"
-exec setpriv --reuid="$APP_UID" --regid="$APP_GID" --clear-groups \
+setpriv --reuid="$APP_UID" --regid="$APP_GID" --clear-groups \
   --inh-caps=-all --no-new-privs \
-  litestream replicate -config /etc/litestream.yml -exec /start.sh
+  litestream replicate -config /etc/litestream.yml -exec /start.sh &
+main_pid=$!
+if [ -n "$lease_id" ]; then
+  keep_lock &
+  keeper_pid=$!
+fi
+log "litestream + vaultwarden started as uid $APP_UID"
+
+rc=0
+wait "$main_pid" || rc=$?
+main_pid=""
+if [ -n "$keeper_pid" ]; then
+  if kill -0 "$keeper_pid" 2>/dev/null; then
+    kill "$keeper_pid" 2>/dev/null || true
+  elif [ "$rc" -eq 0 ]; then
+    rc=75 # the lock keeper stopped us: report a failure, not a clean exit
+  fi
+fi
+release_lock
+log "exited with code $rc"
+exit "$rc"
