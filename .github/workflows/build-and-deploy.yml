@@ -1,0 +1,98 @@
+name: build-and-deploy
+
+# Builds the Vaultwarden + Litestream image, publishes it on GHCR and rolls it
+# out to Azure Container Apps. Azure login uses OIDC: no secrets on GitHub.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'image/**'
+      - 'scripts/rollout.sh'
+      - '.github/workflows/build-and-deploy.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: build-and-deploy
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: docker build --pull -t vaultwarden-litestream:ci image/
+
+      - name: Smoke test
+        run: |
+          docker run --rm --entrypoint litestream vaultwarden-litestream:ci version
+          # Replica unreachable: the entrypoint must fail, never start an empty vault.
+          if docker run --rm -e LITESTREAM_AZURE_ACCOUNT_NAME=x -e LITESTREAM_AZURE_CONTAINER=x \
+               -e LITESTREAM_AZURE_ENDPOINT=http://127.0.0.1:9/x -e RESTORE_TIMEOUT=15 \
+               vaultwarden-litestream:ci; then
+            echo "the entrypoint started without a reachable replica" >&2
+            exit 1
+          fi
+
+      - name: Push to GitHub Container Registry
+        id: push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          repo="ghcr.io/${OWNER,,}/vaultwarden-litestream"
+          tag="sha-${GITHUB_SHA::12}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker tag vaultwarden-litestream:ci "$repo:$tag"
+          docker tag vaultwarden-litestream:ci "$repo:latest"
+          docker push -q "$repo:$tag"
+          docker push -q "$repo:latest"
+          image=$(docker inspect --format '{{index .RepoDigests 0}}' "$repo:$tag")
+          docker logout ghcr.io
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "Published \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: build
+    if: vars.AZURE_CLIENT_ID != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Azure login (OIDC)
+        env:
+          CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" | jq -r .value)
+          az login --service-principal -u "$CLIENT_ID" -t "$TENANT_ID" --federated-token "$token" -o none
+          az account set -s "$SUBSCRIPTION_ID"
+
+      - name: Roll out (stops the old revision first, rolls back on failure)
+        env:
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+          PUBLIC_URL: ${{ vars.PUBLIC_URL }}
+          IMAGE: ${{ needs.build.outputs.image }}
+        run: scripts/rollout.sh "$RG" "$IMAGE" "$PUBLIC_URL"
+
+      - name: Azure logout
+        if: always()
+        run: az logout || true

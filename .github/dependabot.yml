@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # New Vaultwarden / Litestream releases: a PR per update. Merging it builds
+  # the image and rolls it out (see .github/workflows/build-and-deploy.yml).
+  - package-ecosystem: docker
+    directory: /image
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: image
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

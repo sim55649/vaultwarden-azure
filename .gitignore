@@ -1,0 +1,9 @@
+# Never commit keys, certificates or local data
+*.pem
+*.key
+*.pfx
+*.crt
+*.sqlite3*
+.env
+.env.*
+!config.env

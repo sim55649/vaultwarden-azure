@@ -1,0 +1,30 @@
+# Litestream configuration. ${VAR} values are expanded from the environment
+# variables set on the container (see infra/main.bicep).
+
+logging:
+  level: info
+
+# Never delete anything from the replica. The app identity has no delete
+# permission on the storage account, so a compromised container cannot destroy
+# the backups. Old files are moved to the Cold tier by a lifecycle rule.
+retention:
+  enabled: false
+
+# Full snapshot every hour the app is running. With scale-to-zero the 24h
+# default would rarely fire, and restores would have to replay many small files.
+snapshot:
+  interval: 1h
+
+# Container Apps gives the replica 60s to stop (terminationGracePeriodSeconds).
+shutdown-sync-timeout: 25s
+
+dbs:
+  - path: /data/db.sqlite3
+    replica:
+      type: abs
+      account-name: ${LITESTREAM_AZURE_ACCOUNT_NAME}
+      bucket: ${LITESTREAM_AZURE_CONTAINER}
+      path: vaultwarden
+      # Empty in Azure (default endpoint + managed identity). Local tests point
+      # it to Azurite and set LITESTREAM_AZURE_ACCOUNT_KEY.
+      endpoint: ${LITESTREAM_AZURE_ENDPOINT}

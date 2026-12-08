@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Azure CLI in a container, nothing to install locally.
+# Credentials are cached in ~/.azure-vaultwarden; remove them with: scripts/az logout
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+mkdir -p "$HOME/.azure-vaultwarden"
+tty=()
+[ -t 0 ] && tty=(-t)
+exec podman run --rm -i "${tty[@]}" --network host \
+  -v "$HOME/.azure-vaultwarden:/root/.azure" \
+  -v "$root:/work" -w /work \
+  -e BROWSER=echo \
+  -e AZURE_CORE_COLLECT_TELEMETRY=no \
+  -e AZURE_CORE_LOGIN_EXPERIENCE_V2=off \
+  -e AZURE_CORE_ONLY_SHOW_ERRORS=yes \
+  -e DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
+  mcr.microsoft.com/azure-cli:2.94.1 az "$@"
