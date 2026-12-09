@@ -13,6 +13,10 @@ snapshot:
   interval: 6h
   retention: 168h # 7 days of point-in-time restore
 
+# Check for compacted L0 files to delete once a minute instead of every 15 s:
+# fewer list requests to the storage account (less inbound traffic).
+l0-retention-check-interval: 1m
+
 # Container Apps gives the replica 60s to stop (terminationGracePeriodSeconds).
 shutdown-sync-timeout: 25s
 

@@ -516,6 +516,8 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
             { name: 'ATTACHMENTS_FOLDER', value: '/files/attachments' }
             { name: 'SENDS_FOLDER', value: '/files/sends' }
             { name: 'LOG_LEVEL', value: 'warn' }
+            { name: 'ORG_EVENTS_ENABLED', value: 'true' }
+            { name: 'EVENTS_DAYS_RETAIN', value: '365' }
             { name: 'TS_ENABLED', value: privateAccess ? 'true' : 'false' }
             { name: 'TS_HOSTNAME', value: tailscaleHostname }
             { name: 'TS_STATE_DIR', value: '/tsstate' }

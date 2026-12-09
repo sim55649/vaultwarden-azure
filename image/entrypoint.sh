@@ -5,7 +5,7 @@
 #
 # Safety rules:
 #  - single writer: before restoring, take an exclusive lease on a lock blob
-#    (Azure Blob lease, 60 s, renewed every 20 s). A second instance, e.g. an
+#    (Azure Blob lease, 60 s, renewed every 20 s on one kept-alive connection). A second instance, e.g. an
 #    old revision Container Apps keeps alive during an update, waits until the
 #    first one has stopped and released the lock. If the lease cannot be
 #    renewed, this instance stops itself before another one can take over;
@@ -94,30 +94,77 @@ acquire_lock() {
   done
 }
 
-# Runs in the background: renews the lease every 20 s. After three failed
-# attempts in a row (at most ~45 s after the last renewal, the lease lasts 60 s)
+# Writes a curl config that renews the lease $1 times, one every 20 s, over a
+# single kept-alive HTTPS connection. The file holds the token: root only.
+write_renew_config() {
+  (
+    umask 077
+    {
+      echo 'silent'
+      echo 'request = "PUT"'
+      echo 'max-time = 5'
+      echo 'rate = "3/m"'
+      # stderr is unbuffered: each status code reaches the reader right away
+      printf '%s\n' 'write-out = "%{stderr}%{http_code}\n"'
+      echo "header = \"Authorization: Bearer $token\""
+      echo "header = \"x-ms-version: $API_VERSION\""
+      echo 'header = "x-ms-lease-action: renew"'
+      echo "header = \"x-ms-lease-id: $lease_id\""
+      echo 'header = "Content-Length: 0"'
+      i=0
+      while [ "$i" -lt "$1" ]; do
+        echo 'output = "/dev/null"'
+        echo "url = \"$LOCK_URL?comp=lease\""
+        i=$((i + 1))
+      done
+    } > /tmp/lease.cfg
+  )
+}
+
+# Runs in the background: renews the lease every 20 s. Each batch of 30
+# renewals (~10 min) runs in one curl process on one HTTPS connection, so the
+# TLS handshake happens every ~10 min instead of three times a minute (less
+# inbound traffic: Azure bills an idle replica at the idle rate only below
+# 1000 bytes/s). After a failed renewal it retries every 5 s; after three
+# failures in a row (at most ~45 s after the last renewal, the lease lasts 60 s)
 # it stops everything, so that two writers can never overlap.
 keep_lock() {
+  fifo=/tmp/lease.fifo
   fails=0
-  n=0
-  while sleep 20; do
-    n=$((n + 1))
-    if [ $((n % 30)) -eq 0 ]; then get_token || true; fi
-    while :; do
-      code=$(lease renew -H "x-ms-lease-id: $lease_id")
+  while :; do
+    get_token || true
+    write_renew_config "${LEASE_BATCH:-30}"
+    rm -f "$fifo"
+    mkfifo -m 600 "$fifo"
+    curl -K /tmp/lease.cfg > /dev/null 2> "$fifo" &
+    cpid=$!
+    while read -r code; do
       if [ "$code" = 200 ]; then
         fails=0
-        break
+        continue
       fi
-      fails=$((fails + 1))
+      fails=1
       log "writer lock renewal failed (HTTP $code, attempt $fails)"
+      kill "$cpid" 2>/dev/null || true
+      break
+    done < "$fifo"
+    wait "$cpid" 2>/dev/null || true
+    rm -f "$fifo" /tmp/lease.cfg
+    while [ "$fails" -gt 0 ]; do
       if [ "$fails" -ge 3 ]; then
         log "writer lock lost: stopping to avoid two writers"
         kill -TERM "$main_pid" 2>/dev/null || true
         return 1
       fi
-      get_token || true
       sleep 5
+      get_token || true
+      code=$(lease renew -H "x-ms-lease-id: $lease_id")
+      if [ "$code" = 200 ]; then
+        fails=0
+      else
+        fails=$((fails + 1))
+        log "writer lock renewal failed (HTTP $code, attempt $fails)"
+      fi
     done
   done
 }
