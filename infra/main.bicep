@@ -25,7 +25,13 @@ param ipHeader string = 'X-Forwarded-For'
 @description('CIDR ranges allowed to reach the ingress. Empty = everyone.')
 param allowedIpRanges array = []
 
-@description('0 = scale to zero when idle (free tier), 1 = always on.')
+@description('Private access: no public ingress, Vaultwarden is published only inside a Tailscale tailnet (always on).')
+param privateAccess bool = false
+
+@description('Tailscale machine name of the vault (https://<name>.<tailnet>.ts.net).')
+param tailscaleHostname string = 'vault'
+
+@description('0 = scale to zero when idle (free tier), 1 = always on. Ignored with privateAccess.')
 @allowed([0, 1])
 param minReplicas int = 0
 
@@ -67,6 +73,7 @@ var roles = {
   kvSecretsUser: '4633458b-17de-408a-b874-0445c86b69e6'
   kvSecretsOfficer: 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
   blobReader: '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
+  blobContributor: 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
   contributor: 'b24988ac-6180-42a0-ab88-20f7382dd24c'
   reader: 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
   miOperator: 'f1a07417-d97a-45cb-824c-7a7467783830'
@@ -201,16 +208,6 @@ resource stDbLifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@202
     policy: {
       rules: [
         {
-          // Litestream files are never deleted (restores need the full chain): only made cheaper.
-          name: 'litestream-to-cool'
-          enabled: true
-          type: 'Lifecycle'
-          definition: {
-            filters: { blobTypes: ['blockBlob'], prefixMatch: ['litestream/'] }
-            actions: { baseBlob: { tierToCool: { daysAfterModificationGreaterThan: 30 } } }
-          }
-        }
-        {
           name: 'snapshots-expire'
           enabled: true
           type: 'Lifecycle'
@@ -225,13 +222,13 @@ resource stDbLifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@202
           }
         }
         {
-          // Overwritten blobs keep their previous version for 90 days.
+          // Deleted or overwritten blobs stay available as previous versions for 30 days.
           name: 'old-versions-expire'
           enabled: true
           type: 'Lifecycle'
           definition: {
             filters: { blobTypes: ['blockBlob'] }
-            actions: { version: { delete: { daysAfterCreationGreaterThan: 90 } } }
+            actions: { version: { delete: { daysAfterCreationGreaterThan: 30 } } }
           }
         }
       ]
@@ -285,6 +282,17 @@ resource share 'Microsoft.Storage/storageAccounts/fileServices/shares@2023-05-01
   }
 }
 
+// Tailscale node state (keys, HTTPS certificate). Not part of the backups.
+resource shareTailscale 'Microsoft.Storage/storageAccounts/fileServices/shares@2023-05-01' = {
+  parent: stFilesSvc
+  name: 'tailscale'
+  properties: {
+    accessTier: 'TransactionOptimized'
+    enabledProtocols: 'SMB'
+    shareQuota: 1
+  }
+}
+
 // ---------------------------------------------------------------- key vault
 
 resource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {
@@ -333,11 +341,14 @@ resource raAdminKv 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+// Litestream removes its old files itself: delete is allowed in this container only.
+// Blob Data Contributor cannot delete previous versions, so deleted files stay
+// recoverable for 30 days.
 resource raAppReplica 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(cLitestream.id, idApp.id, roleBlobWriter.id)
+  name: guid(cLitestream.id, idApp.id, roles.blobContributor)
   scope: cLitestream
   properties: {
-    roleDefinitionId: roleBlobWriter.id
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.blobContributor)
     principalId: idApp.properties.principalId
     principalType: 'ServicePrincipal'
   }
@@ -427,6 +438,27 @@ resource envFilesRo 'Microsoft.App/managedEnvironments/storages@2024-03-01' = {
   }
 }
 
+resource envTailscale 'Microsoft.App/managedEnvironments/storages@2024-03-01' = {
+  parent: env
+  name: 'vwtailscale'
+  properties: {
+    azureFile: {
+      accountName: stFiles.name
+      accountKey: stFiles.listKeys().keys[0].value
+      shareName: shareTailscale.name
+      accessMode: 'ReadWrite'
+    }
+  }
+}
+
+var ipRules = [
+  for (cidr, i) in allowedIpRanges: {
+    name: 'allow-${i}'
+    action: 'Allow'
+    ipAddressRange: cidr
+  }
+]
+
 var publicUrl = empty(domain) ? 'https://${names.app}.${env.properties.defaultDomain}' : domain
 
 var litestreamEnv = [
@@ -449,19 +481,13 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
     workloadProfileName: 'Consumption'
     configuration: {
       activeRevisionsMode: 'Single'
-      ingress: {
+      ingress: privateAccess ? null : {
         external: true
         targetPort: 8080
         transport: 'auto'
         allowInsecure: false
         traffic: [{ latestRevision: true, weight: 100 }]
-        ipSecurityRestrictions: [
-          for (cidr, i) in allowedIpRanges: {
-            name: 'allow-${i}'
-            action: 'Allow'
-            ipAddressRange: cidr
-          }
-        ]
+        ipSecurityRestrictions: ipRules
       }
       secrets: [
         {
@@ -490,11 +516,15 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
             { name: 'ATTACHMENTS_FOLDER', value: '/files/attachments' }
             { name: 'SENDS_FOLDER', value: '/files/sends' }
             { name: 'LOG_LEVEL', value: 'warn' }
+            { name: 'TS_ENABLED', value: privateAccess ? 'true' : 'false' }
+            { name: 'TS_HOSTNAME', value: tailscaleHostname }
+            { name: 'TS_STATE_DIR', value: '/tsstate' }
           ])
           volumeMounts: [
             { volumeName: 'data', mountPath: '/data' }
             { volumeName: 'secrets', mountPath: '/secrets' }
             { volumeName: 'files', mountPath: '/files' }
+            { volumeName: 'tsstate', mountPath: '/tsstate' }
           ]
           probes: [
             {
@@ -523,10 +553,12 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
         }
       ]
       // Never more than one replica: SQLite + Litestream allow a single writer.
+      // Private access: traffic arrives through Tailscale, not through the
+      // Container Apps ingress, so the app cannot be woken up and stays on.
       scale: {
-        minReplicas: minReplicas
+        minReplicas: privateAccess ? 1 : minReplicas
         maxReplicas: 1
-        rules: [{ name: 'http', http: { metadata: { concurrentRequests: '50' } } }]
+        rules: privateAccess ? [] : [{ name: 'http', http: { metadata: { concurrentRequests: '50' } } }]
       }
       volumes: [
         { name: 'data', storageType: 'EmptyDir' }
@@ -539,6 +571,12 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (deployApp) {
           name: 'files'
           storageType: 'AzureFile'
           storageName: envFiles.name
+          mountOptions: 'uid=10001,gid=10001,dir_mode=0700,file_mode=0600'
+        }
+        {
+          name: 'tsstate'
+          storageType: 'AzureFile'
+          storageName: envTailscale.name
           mountOptions: 'uid=10001,gid=10001,dir_mode=0700,file_mode=0600'
         }
       ]
@@ -677,6 +715,6 @@ output jobName string = names.job
 output keyVaultName string = kv.name
 output dbStorageName string = stDb.name
 output publicUrl string = publicUrl
-output appFqdn string = deployApp ? app!.properties.configuration.ingress.fqdn : ''
+output appFqdn string = deployApp ? (app!.properties.configuration.?ingress.?fqdn ?? '') : ''
 output domainVerificationId string = env.properties.customDomainConfiguration.customDomainVerificationId
 output deployClientId string = empty(githubRepo) ? '' : idDeploy!.properties.clientId

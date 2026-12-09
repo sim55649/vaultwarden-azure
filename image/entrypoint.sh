@@ -1,10 +1,11 @@
 #!/bin/sh
 # Restore the SQLite database from Azure Blob Storage (Litestream), then run
 # Vaultwarden as an unprivileged user under `litestream replicate -exec`.
+# Optionally publish it only inside a Tailscale tailnet (TS_ENABLED=true).
 #
 # Safety rules:
 #  - single writer: before restoring, take an exclusive lease on a lock blob
-#    (Azure Blob lease, 60 s, renewed every 15 s). A second instance, e.g. an
+#    (Azure Blob lease, 60 s, renewed every 20 s). A second instance, e.g. an
 #    old revision Container Apps keeps alive during an update, waits until the
 #    first one has stopped and released the lock. If the lease cannot be
 #    renewed, this instance stops itself before another one can take over;
@@ -21,15 +22,23 @@ APP_UID=10001
 APP_GID=10001
 LOCK_URL=${LOCK_URL:-}
 API_VERSION=2021-08-06
+TS_ENABLED=${TS_ENABLED:-false}
+TS_HOSTNAME=${TS_HOSTNAME:-vault}
+TS_STATE_DIR=${TS_STATE_DIR:-/tsstate}
+TS_SOCKET=/tmp/tailscaled.sock
 
 child=""
 main_pid=""
 keeper_pid=""
+tsd_pid=""
+ts_helper_pid=""
+ts_watch_pid=""
 lease_id=""
 token=""
 
 log() { echo "[entrypoint] $*"; }
 die() { echo "[entrypoint] FATAL: $*" >&2; release_lock; exit 1; }
+as_app() { setpriv --reuid="$APP_UID" --regid="$APP_GID" --clear-groups --inh-caps=-all --no-new-privs "$@"; }
 
 # ---------------------------------------------------------------- writer lock
 
@@ -43,7 +52,7 @@ get_token() {
 # lease <acquire|renew|release> [extra curl args]: prints the HTTP status code
 lease() {
   action=$1; shift
-  curl -s -o /dev/null -w '%{http_code}' --max-time 10 -X PUT "$LOCK_URL?comp=lease" \
+  curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X PUT "$LOCK_URL?comp=lease" \
     -H "Authorization: Bearer $token" -H "x-ms-version: $API_VERSION" \
     -H "x-ms-lease-action: $action" -H "Content-Length: 0" "$@" || true
 }
@@ -85,26 +94,31 @@ acquire_lock() {
   done
 }
 
-# Runs in the background: renews the lease, stops everything if it is lost.
+# Runs in the background: renews the lease every 20 s. After three failed
+# attempts in a row (at most ~45 s after the last renewal, the lease lasts 60 s)
+# it stops everything, so that two writers can never overlap.
 keep_lock() {
   fails=0
   n=0
-  while sleep 15; do
+  while sleep 20; do
     n=$((n + 1))
-    if [ $((n % 40)) -eq 0 ]; then get_token || true; fi
-    code=$(lease renew -H "x-ms-lease-id: $lease_id")
-    if [ "$code" = 200 ]; then
-      fails=0
-      continue
-    fi
-    fails=$((fails + 1))
-    log "writer lock renewal failed (HTTP $code, attempt $fails)"
-    get_token || true
-    if [ "$fails" -ge 2 ]; then
-      log "writer lock lost: stopping to avoid two writers"
-      kill -TERM "$main_pid" 2>/dev/null || true
-      return 1
-    fi
+    if [ $((n % 30)) -eq 0 ]; then get_token || true; fi
+    while :; do
+      code=$(lease renew -H "x-ms-lease-id: $lease_id")
+      if [ "$code" = 200 ]; then
+        fails=0
+        break
+      fi
+      fails=$((fails + 1))
+      log "writer lock renewal failed (HTTP $code, attempt $fails)"
+      if [ "$fails" -ge 3 ]; then
+        log "writer lock lost: stopping to avoid two writers"
+        kill -TERM "$main_pid" 2>/dev/null || true
+        return 1
+      fi
+      get_token || true
+      sleep 5
+    done
   done
 }
 
@@ -116,6 +130,77 @@ release_lock() {
   log "writer lock released (HTTP $code)"
 }
 
+# ---------------------------------------------------------------- tailscale
+
+ts() { as_app tailscale --socket="$TS_SOCKET" "$@"; }
+
+# Runs in the background: joins the tailnet (the first time it prints a login
+# URL to approve this node; the node state is kept on Azure Files) and
+# publishes Vaultwarden on https://<hostname>.<tailnet>.ts.net.
+ts_connect() {
+  i=0
+  while [ ! -S "$TS_SOCKET" ] && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
+  until ts up --hostname="$TS_HOSTNAME" --accept-dns=false ${TS_AUTHKEY:+--auth-key="$TS_AUTHKEY"}; do
+    log "tailscale up failed, retrying in 30s"
+    sleep 30
+  done
+  until ts serve --bg http://127.0.0.1:8080; do
+    log "cannot publish over HTTPS yet (enable HTTPS certificates in the Tailscale admin console, DNS page): retrying in 60s"
+    sleep 60
+  done
+  log "published on https://$(ts status --json --peers=false | sed -n 's/.*"DNSName"[[:space:]]*:[[:space:]]*"\([^"]*\)\.".*/\1/p' | head -1)"
+}
+
+# Runs in the background: if tailscaled stops answering, restart the container.
+ts_watch() {
+  fails=0
+  while sleep 30; do
+    if ts status --json --peers=false >/dev/null 2>&1; then
+      fails=0
+      continue
+    fi
+    fails=$((fails + 1))
+    if [ "$fails" -ge 3 ]; then
+      log "tailscaled is not answering: restarting the container"
+      kill -TERM "$main_pid" 2>/dev/null || true
+      return 1
+    fi
+  done
+}
+
+start_tailscale() {
+  mkdir -p "$TS_STATE_DIR"
+  chown "$APP_UID:$APP_GID" "$TS_STATE_DIR" 2>/dev/null || true
+  # Userspace networking: no root, no TUN device. --no-logs-no-support: nothing
+  # is uploaded to Tailscale's log servers.
+  if [ "${TS_DEBUG:-false}" = "true" ]; then
+    as_app tailscaled --tun=userspace-networking --statedir="$TS_STATE_DIR" \
+      --socket="$TS_SOCKET" --no-logs-no-support &
+  else
+    as_app tailscaled --tun=userspace-networking --statedir="$TS_STATE_DIR" \
+      --socket="$TS_SOCKET" --no-logs-no-support >/dev/null 2>&1 &
+  fi
+  tsd_pid=$!
+  ts_connect &
+  ts_helper_pid=$!
+  ts_watch &
+  ts_watch_pid=$!
+  log "tailscale started (hostname $TS_HOSTNAME)"
+}
+
+# ---------------------------------------------------------------- shutdown
+
+stop_bg() { for p in "$@"; do if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; fi; done; }
+
+cleanup() {
+  stop_bg "$keeper_pid" "$ts_helper_pid" "$ts_watch_pid"
+  if [ -n "$tsd_pid" ]; then
+    kill -TERM "$tsd_pid" 2>/dev/null || true
+    wait "$tsd_pid" 2>/dev/null || true
+  fi
+  release_lock
+}
+
 # shellcheck disable=SC2329 # invoked by the trap below
 on_term() {
   log "stop requested"
@@ -124,8 +209,7 @@ on_term() {
     kill -TERM "$main_pid" 2>/dev/null || true
     wait "$main_pid" 2>/dev/null || true
   fi
-  if [ -n "$keeper_pid" ]; then kill "$keeper_pid" 2>/dev/null || true; fi
-  release_lock
+  cleanup
   exit 143
 }
 # PID 1 ignores signals without a handler.
@@ -178,9 +262,7 @@ for d in "${ATTACHMENTS_FOLDER:-/data/attachments}" "${SENDS_FOLDER:-/data/sends
 done
 
 # 4. Litestream replicates continuously and runs Vaultwarden as its child.
-setpriv --reuid="$APP_UID" --regid="$APP_GID" --clear-groups \
-  --inh-caps=-all --no-new-privs \
-  litestream replicate -config /etc/litestream.yml -exec /start.sh &
+as_app litestream replicate -config /etc/litestream.yml -exec /start.sh &
 main_pid=$!
 if [ -n "$lease_id" ]; then
   keep_lock &
@@ -188,16 +270,17 @@ if [ -n "$lease_id" ]; then
 fi
 log "litestream + vaultwarden started as uid $APP_UID"
 
+# 5. Private access through Tailscale (after the lock: one node at a time).
+if [ "$TS_ENABLED" = "true" ]; then
+  start_tailscale
+fi
+
 rc=0
 wait "$main_pid" || rc=$?
 main_pid=""
-if [ -n "$keeper_pid" ]; then
-  if kill -0 "$keeper_pid" 2>/dev/null; then
-    kill "$keeper_pid" 2>/dev/null || true
-  elif [ "$rc" -eq 0 ]; then
-    rc=75 # the lock keeper stopped us: report a failure, not a clean exit
-  fi
+if [ -n "$keeper_pid" ] && ! kill -0 "$keeper_pid" 2>/dev/null && [ "$rc" -eq 0 ]; then
+  rc=75 # the lock keeper stopped us: report a failure, not a clean exit
 fi
-release_lock
+cleanup
 log "exited with code $rc"
 exit "$rc"

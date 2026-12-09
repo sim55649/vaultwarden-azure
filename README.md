@@ -1,24 +1,31 @@
 # Vaultwarden su Azure Container Apps
 
 Vaultwarden con database SQLite replicato in continuo su Azure Blob Storage da
-Litestream. Niente VM, niente database gestito: il container può spegnersi quando
-nessuno lo usa (scale-to-zero) e restare nella quota gratuita di Container Apps.
+Litestream. Niente VM, niente database gestito.
+
+Due modalità di accesso (`ACCESS` in `config.env`):
+
+- **tailscale** (predefinita): nessun ingresso pubblico. Vaultwarden è pubblicato
+  solo nel tuo tailnet su `https://vault.<tailnet>.ts.net`, con certificato HTTPS
+  di Tailscale. Il container resta sempre acceso.
+- **public**: URL di Container Apps su internet, con scale-to-zero.
 
 ```
-Client Bitwarden ──HTTPS──▶ Cloudflare (proxy, WAF, Access su /admin)
-                                  │ solo IP Cloudflare
+Client Bitwarden (con Tailscale attivo) ──WireGuard──▶ tailnet
+                                  │ https://vault.<tailnet>.ts.net
                                   ▼
-             Azure Container Apps · 1 replica max · scale-to-zero
+             Azure Container Apps · 1 replica · nessun ingresso pubblico
              ┌──────────────────────────────────────────────┐
              │ entrypoint.sh: lock esclusivo, ripristino DB  │
              │ litestream replicate ──exec──▶ vaultwarden    │  uid 10001, porta 8080
+             │ tailscaled (userspace) ──serve──▶ :8080       │
              │ /data (effimero) · /secrets (Key Vault)       │
-             │ /files (Azure Files: allegati e Send)         │
+             │ /files (allegati e Send) · /tsstate (nodo)    │
              └──────────────────────────────────────────────┘
                     │ managed identity, nessuna chiave
                     ▼
    Storage "db" (solo Entra ID, ZRS, versioning, soft delete 30 gg)
-     ├─ litestream/  replica continua (~1 s), mai cancellata
+     ├─ litestream/  replica continua (~1 s), ripristino a un istante: 7 giorni
      ├─ snapshots/   copia notturna verificata (job di backup), 365 gg
      └─ locks/       lease dell'istanza che scrive
 ```
@@ -28,9 +35,12 @@ Client Bitwarden ──HTTPS──▶ Cloudflare (proxy, WAF, Access su /admin)
 - **Nessun avvio con vault vuoto.** Se il replica non contiene backup il container
   si rifiuta di partire (salvo `ALLOW_EMPTY_START=true`, usato solo al primo
   deploy). Se il ripristino fallisce (identità, permessi, rete) si ferma con errore.
-- **Backup non cancellabili dall'app.** Le identità dell'app e del job hanno un
-  ruolo custom che può leggere e creare blob ma non cancellarli. Litestream ha la
-  retention disattivata, versioning e soft delete coprono le sovrascritture.
+- **Nessuna superficie pubblica** (modalità tailscale): la pagina di login non è
+  raggiungibile da internet; entrano solo i dispositivi approvati nel tuo tailnet.
+- **Backup protetti.** L'app può cancellare solo nel container `litestream` (lo fa
+  Litestream per i file vecchi): i file cancellati restano recuperabili 30 giorni
+  come versioni precedenti, che l'app non può eliminare. Le copie notturne stanno
+  in `snapshots`, dove app e job possono solo aggiungere.
 - **Nessuna chiave dello storage per il DB:** `allowSharedKeyAccess=false`, accesso
   solo con managed identity.
 - **Chiave RSA delle sessioni in Key Vault** (RBAC, purge protection): i riavvii non
@@ -47,9 +57,22 @@ Client Bitwarden ──HTTPS──▶ Cloudflare (proxy, WAF, Access su /admin)
 
 ## Costi
 
-Con `MIN_REPLICAS=0` il compute rientra nella quota gratuita mensile finché il
-container resta acceso meno di ~200 ore al mese. Storage, Key Vault e log costano
-centesimi. Con `MIN_REPLICAS=1` (sempre acceso) circa 4-5 €/mese.
+- **tailscale** (sempre acceso): ~4 CHF/mese se Azure considera la replica "a
+  riposo" (CPU < 0,01 vCPU e traffico in entrata < 1000 byte/s), fino a ~12 CHF/mese
+  altrimenti. Storage, Key Vault e log costano centesimi.
+- **public** con scale-to-zero: gratis fino a ~200 ore di accensione al mese.
+
+## Tailscale: primo collegamento
+
+1. Console Tailscale → DNS: attiva **HTTPS Certificates** (MagicDNS è già attivo).
+2. Dopo il deploy, il log del container mostra `To authenticate, visit: https://login.tailscale.com/a/...`:
+   apri il link e approva il nodo `vault`.
+3. Console Tailscale → Machines → `vault` → **Disable key expiry** (altrimenti dopo
+   180 giorni il nodo va riapprovato).
+4. Sui dispositivi: Tailscale attivo, nel client Bitwarden "Self-hosted" con
+   `https://vault.<tailnet>.ts.net`.
+
+Lo stato del nodo è su Azure Files (`tailscale`), fuori dai backup.
 
 ## Struttura
 

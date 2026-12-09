@@ -4,16 +4,14 @@
 logging:
   level: info
 
-# Never delete anything from the replica. The app identity has no delete
-# permission on the storage account, so a compromised container cannot destroy
-# the backups. Old files are moved to the Cold tier by a lifecycle rule.
-retention:
-  enabled: false
-
-# Full snapshot every hour the app is running. With scale-to-zero the 24h
-# default would rarely fire, and restores would have to replay many small files.
+# Litestream removes old files itself, so the replica stays small and quick to
+# list. The app identity may delete only inside the "litestream" container:
+# deleted files stay recoverable for 30 days (soft delete + versioning) and the
+# nightly verified copies live in "snapshots", which the app cannot touch.
+# Litestream always keeps the most recent snapshot.
 snapshot:
-  interval: 1h
+  interval: 6h
+  retention: 168h # 7 days of point-in-time restore
 
 # Container Apps gives the replica 60s to stop (terminationGracePeriodSeconds).
 shutdown-sync-timeout: 25s

@@ -6,6 +6,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source ./config.env
+# Personal values (e.g. DOMAIN with the tailnet name), not committed.
+if [ -f ./config.local.env ]; then source ./config.local.env; fi
 AZ=${AZ:-scripts/az}
 APP="ca-$PREFIX"
 
@@ -20,6 +22,9 @@ if [ -z "$image" ]; then
   exit 1
 fi
 
+private=false
+[ "$ACCESS" = tailscale ] && private=true
+
 case "${ALLOWED_IP_RANGES:-}" in
   cloudflare) ranges=$(curl -fsS https://www.cloudflare.com/ips-v4 | jq -R . | jq -sc 'map(select(length > 0))') ;;
   "") ranges='[]' ;;
@@ -31,6 +36,7 @@ $AZ deployment group create -g "$RG" -n vaultwarden \
   --parameters prefix="$PREFIX" image="$image" adminPrincipalId="$admin" \
                githubRepo="$GITHUB_REPO" domain="${DOMAIN:-}" ipHeader="$IP_HEADER" \
                allowedIpRanges="$ranges" minReplicas="$MIN_REPLICAS" deployApp=true \
+               privateAccess="$private" tailscaleHostname="$TAILSCALE_HOSTNAME" \
                "$@" \
   --query 'properties.outputs' -o json
 

@@ -7,3 +7,4 @@
 .env
 .env.*
 !config.env
+config.local.env
