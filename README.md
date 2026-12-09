@@ -124,3 +124,13 @@ scripts/az containerapp logs show -g rg-vaultwarden -n ca-vw --tail 100
 scripts/az containerapp job start -g rg-vaultwarden -n caj-vw-backup
 scripts/az containerapp revision list -g rg-vaultwarden -n ca-vw -o table
 ```
+
+## Problemi noti
+
+- **`compaction failed ... non-contiguous transaction ids`** nei log: il replica
+  contiene file scritti da due istanze nello stesso momento (successo una volta,
+  prima del lock). I ripristini funzionano dagli snapshot completi, ma conviene
+  ripartire da un replica pulito: con il vault vuoto basta fermare l'app,
+  cancellare `litestream/vaultwarden/` (restano versioni precedenti per 30 giorni)
+  e riavviare con `allowEmptyStart=true`; con dati, prima ripristinare il database
+  e poi ricaricarlo come primo snapshot.
