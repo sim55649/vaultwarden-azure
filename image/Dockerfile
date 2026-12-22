@@ -5,7 +5,7 @@
 # continuously, and on shutdown stops Vaultwarden first and then performs a
 # final sync. Base images are pinned by digest; Dependabot proposes updates.
 
-FROM docker.io/litestream/litestream:0.5.19-scratch@sha256:13ad722125cd60391a24fc762fca52edcfe5b57330f4f16e94af0ea1f8b071fe AS litestream
+FROM docker.io/litestream/litestream:0.5.21-scratch@sha256:1d27972093a7f6c0f2ca2f0af051b22520f8dcc7322cc84014776a3d0cdb9575 AS litestream
 
 FROM docker.io/tailscale/tailscale:v1.106.4@sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c AS tailscale
 
