@@ -9,7 +9,7 @@ FROM docker.io/litestream/litestream:0.5.19-scratch@sha256:13ad722125cd60391a24f
 
 FROM docker.io/tailscale/tailscale:v1.106.4@sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c AS tailscale
 
-FROM docker.io/vaultwarden/server:1.37.5@sha256:4fe17f415f90087377d37c755e0ea3cf189dcc6794e49cdd2a9adbb4937d9e1f
+FROM docker.io/vaultwarden/server:1.38.0@sha256:56a42f2a8c00a9cdc4ba9e4bcbbe752799d2fa602544b380aa487ca1013ff950
 
 # Unprivileged user that runs Litestream and Vaultwarden (entrypoint drops to it).
 RUN groupadd --system --gid 10001 vaultwarden \
